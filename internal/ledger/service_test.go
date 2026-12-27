@@ -16,6 +16,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const testUnit = int64(1_000_000)
@@ -138,6 +139,12 @@ func TestIdempotentReplayDoesNotDoubleSpend(t *testing.T) {
 	svc, store := newTestEnv(t)
 	req := deposit("d2", 250*testUnit)
 	first := mustPost(t, svc, req)
+	if first.Deduplicated {
+		t.Fatal("initial transaction is marked deduplicated")
+	}
+	if first.Signature == nil || len(first.Signature.Value) == 0 || len(first.Signature.Digest) == 0 {
+		t.Fatal("initial transaction has no signature or digest")
+	}
 
 	// Ретрай в другом порядке проводок — для клиента это тот же запрос.
 	replay := deposit("d2", 250*testUnit)
@@ -150,10 +157,48 @@ func TestIdempotentReplayDoesNotDoubleSpend(t *testing.T) {
 	if !second.Deduplicated {
 		t.Fatal("replay is not marked deduplicated")
 	}
-	if got := playerBalance(t, svc); got != 250*testUnit {
-		t.Fatalf("balance after replay = %d, want %d", got, 250*testUnit)
+	if !proto.Equal(first.Signature, second.Signature) {
+		t.Fatal("replay changed the original signature")
+	}
+	if !proto.Equal(first.CommittedAt, second.CommittedAt) {
+		t.Fatal("replay changed the original commit time")
 	}
 
+	// The response must report both accounts' original committed balances,
+	// independently of the order of postings in the retry.
+	wantBalances := map[string]int64{
+		testHouseHot:   750 * testUnit,
+		testPlayerMain: 250 * testUnit,
+	}
+	for _, response := range []*ledgerv1.PostTransactionResponse{first, second} {
+		if len(response.Balances) != len(wantBalances) {
+			t.Fatalf("response has %d balances, want %d", len(response.Balances), len(wantBalances))
+		}
+		seen := make(map[string]bool, len(wantBalances))
+		for _, b := range response.Balances {
+			want, ok := wantBalances[b.GetAccountId()]
+			if !ok || seen[b.GetAccountId()] || b.GetBalance() != want {
+				t.Fatalf("unexpected or duplicate account balance: %v", b)
+			}
+			seen[b.GetAccountId()] = true
+		}
+	}
+	for _, original := range first.Balances {
+		for _, replayed := range second.Balances {
+			if original.AccountId == replayed.AccountId && !proto.Equal(original, replayed) {
+				t.Fatalf("replay changed account metadata: %s", original.AccountId)
+			}
+		}
+	}
+	for accountID, want := range wantBalances {
+		current, err := svc.GetAccount(context.Background(), &ledgerv1.GetAccountRequest{AccountId: accountID})
+		if err != nil {
+			t.Fatalf("get account %s: %v", accountID, err)
+		}
+		if current.Account.Balance != want {
+			t.Fatalf("current balance for %s = %d, want %d", accountID, current.Account.Balance, want)
+		}
+	}
 	var count int
 	if err := store.DB().QueryRow(
 		`SELECT COUNT(*) FROM ledger_entries WHERE tx_id = ?`, first.TxId).Scan(&count); err != nil {
